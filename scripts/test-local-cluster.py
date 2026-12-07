@@ -29,9 +29,18 @@ RETRYABLE_BIND_MARKERS = (
 
 
 class NodeStartupError(RuntimeError):
-    def __init__(self, message, *, retryable=False):
+    def __init__(
+        self,
+        message,
+        *,
+        retryable=False,
+        needs_disable_cluster_bus_protected_mode=False,
+    ):
         super().__init__(message)
         self.retryable = retryable
+        self.needs_disable_cluster_bus_protected_mode = (
+            needs_disable_cluster_bus_protected_mode
+        )
 
 
 def _bind_reserved_socket(port):
@@ -86,15 +95,25 @@ def reserve_ports(count):
         yield [reservation.getsockname()[1] for reservation in reservations]
 
 
-def node_config(directory, client_port, bus_port):
+def node_config(
+    directory,
+    client_port,
+    bus_port,
+    *,
+    disable_cluster_bus_protected_mode=False,
+):
     escaped_directory = str(directory).replace("\\", "\\\\").replace('"', '\\"')
-    return "\n".join(
+    lines = [
+        f"bind {HOST}",
+        "protected-mode yes",
+        f"port {client_port}",
+        f"cluster-port {bus_port}",
+        "cluster-enabled yes",
+    ]
+    if disable_cluster_bus_protected_mode:
+        lines.append("cluster-bus-port-protected-mode no")
+    lines.extend(
         [
-            f"bind {HOST}",
-            "protected-mode yes",
-            f"port {client_port}",
-            f"cluster-port {bus_port}",
-            "cluster-enabled yes",
             "cluster-config-file nodes.conf",
             "cluster-node-timeout 5000",
             f"cluster-announce-ip {HOST}",
@@ -107,6 +126,7 @@ def node_config(directory, client_port, bus_port):
             "",
         ]
     )
+    return "\n".join(lines)
 
 
 def test_environment(inherited, seed_urls):
@@ -138,6 +158,14 @@ def read_log_tail(log_path, max_lines=20, max_chars=2000):
 def is_retryable_bind_failure(log_text):
     lowered = log_text.lower()
     return any(marker in lowered for marker in RETRYABLE_BIND_MARKERS)
+
+
+def requires_cluster_bus_protected_mode_override(log_text):
+    lowered = log_text.lower()
+    return "cluster-bus-port-protected-mode" in lowered and (
+        "cluster-bus-port-protected-mode is enabled" in lowered
+        or "tls-cluster" in lowered
+    )
 
 
 def read_process_id(port, timeout=0.5):
@@ -181,6 +209,9 @@ def wait_for_owned_servers(nodes, timeout=15):
                 raise NodeStartupError(
                     detail,
                     retryable=is_retryable_bind_failure(log_tail),
+                    needs_disable_cluster_bus_protected_mode=requires_cluster_bus_protected_mode_override(
+                        log_tail
+                    ),
                 )
             try:
                 actual_pid = read_process_id(port)
@@ -227,8 +258,12 @@ def owned_children():
 
 
 def start_cluster_nodes(redis_server, temporary_root, children, max_attempts=MAX_START_ATTEMPTS):
-    for attempt in range(1, max_attempts + 1):
-        attempt_root = temporary_root / f"attempt-{attempt}"
+    attempt = 1
+    run_index = 0
+    disable_cluster_bus_protected_mode = False
+    while attempt <= max_attempts:
+        run_index += 1
+        attempt_root = temporary_root / f"attempt-{run_index}"
         attempt_root.mkdir()
         try:
             with reserve_port_sockets(6) as reservations:
@@ -243,7 +278,13 @@ def start_cluster_nodes(redis_server, temporary_root, children, max_attempts=MAX
                     config = directory / "redis.conf"
                     log_path = directory / "redis.log"
                     config.write_text(
-                        node_config(directory, client_port, bus_port), encoding="utf-8"
+                        node_config(
+                            directory,
+                            client_port,
+                            bus_port,
+                            disable_cluster_bus_protected_mode=disable_cluster_bus_protected_mode,
+                        ),
+                        encoding="utf-8",
                     )
                     nodes.append(
                         (
@@ -284,6 +325,17 @@ def start_cluster_nodes(redis_server, temporary_root, children, max_attempts=MAX
         except NodeStartupError as error:
             stop_children(children)
             children.clear()
+            if (
+                error.needs_disable_cluster_bus_protected_mode
+                and not disable_cluster_bus_protected_mode
+            ):
+                disable_cluster_bus_protected_mode = True
+                print(
+                    "检测到 Redis 启用了 cluster-bus-port-protected-mode，仅为本地 loopback 隔离测试显式关闭后重试。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             if not error.retryable or attempt >= max_attempts:
                 raise
             print(
@@ -291,6 +343,7 @@ def start_cluster_nodes(redis_server, temporary_root, children, max_attempts=MAX
                 file=sys.stderr,
                 flush=True,
             )
+            attempt += 1
 
 
 def main():

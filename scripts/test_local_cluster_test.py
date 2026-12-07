@@ -146,10 +146,23 @@ class ClusterLauncherSafetyTests(unittest.TestCase):
         self.assertIn("port 17000", config)
         self.assertIn("cluster-port 17001", config)
         self.assertIn("cluster-enabled yes", config)
+        self.assertNotIn("cluster-bus-port-protected-mode", config)
         self.assertIn("cluster-config-file nodes.conf", config)
         self.assertIn("appendonly no", config)
         self.assertIn('save ""', config)
         self.assertIn('dir "node \\"one\\""', config)
+
+    def test_node_config_can_disable_cluster_bus_protected_mode_while_keeping_loopback(self):
+        config = cluster.node_config(
+            Path("node-one"),
+            17000,
+            17001,
+            disable_cluster_bus_protected_mode=True,
+        )
+
+        self.assertIn("bind 127.0.0.1", config)
+        self.assertIn("protected-mode yes", config)
+        self.assertIn("cluster-bus-port-protected-mode no", config)
 
     def test_cleanup_terminates_only_the_children_it_is_given(self):
         stopped = FakeChild(running=True)
@@ -182,9 +195,34 @@ class ClusterLauncherSafetyTests(unittest.TestCase):
                 cluster.wait_for_owned_servers([(17000, child, log_path)], timeout=0.01)
 
         self.assertTrue(caught.exception.retryable)
+        self.assertFalse(caught.exception.needs_disable_cluster_bus_protected_mode)
         self.assertIn("71864", str(caught.exception))
         self.assertIn("退出码 1", str(caught.exception))
         self.assertIn("Address already in use", str(caught.exception))
+
+    def test_wait_for_owned_servers_detects_cluster_bus_protected_mode_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            log_path = Path(temporary) / "redis.log"
+            log_path.write_text(
+                "*** FATAL CONFIG FILE ERROR (Redis 8.12.0) ***\n"
+                "cluster-bus-port-protected-mode is enabled but tls-cluster is disabled, "
+                "Either set 'tls-cluster yes', or set 'cluster-bus-port-protected-mode no'\n",
+                encoding="utf-8",
+            )
+            child = FakeChild(running=False, returncode=1, pid=75015)
+            with self.assertRaises(cluster.NodeStartupError) as caught:
+                cluster.wait_for_owned_servers([(26683, child, log_path)], timeout=0.01)
+
+        self.assertFalse(caught.exception.retryable)
+        self.assertTrue(caught.exception.needs_disable_cluster_bus_protected_mode)
+
+    def test_bad_directive_for_cluster_bus_protected_mode_is_not_treated_as_override_needed(self):
+        log_text = (
+            "*** FATAL CONFIG FILE ERROR (Redis 7.4.2) ***\n"
+            ">>> 'cluster-bus-port-protected-mode no'\n"
+            "Bad directive or wrong number of arguments\n"
+        )
+        self.assertFalse(cluster.requires_cluster_bus_protected_mode_override(log_text))
 
     def test_start_cluster_nodes_releases_ports_per_node(self):
         reservations = []
@@ -278,6 +316,74 @@ class ClusterLauncherSafetyTests(unittest.TestCase):
                     )
 
         self.assertEqual(spawn_count, 1)
+        self.assertEqual(children, [])
+
+    def test_start_cluster_nodes_retries_once_with_cluster_bus_protected_mode_disabled(self):
+        seen_configs = []
+
+        def fake_popen(cmd, **_kwargs):
+            config_text = Path(cmd[1]).read_text(encoding="utf-8")
+            seen_configs.append(config_text)
+            return FakeChild(running=True, pid=8000 + len(seen_configs))
+
+        def fake_wait(_entries, **_kwargs):
+            if "cluster-bus-port-protected-mode no" not in seen_configs[-1]:
+                raise cluster.NodeStartupError(
+                    "cluster-bus-port-protected-mode is enabled",
+                    retryable=False,
+                    needs_disable_cluster_bus_protected_mode=True,
+                )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            children = []
+            with (
+                mock.patch.object(socket, "socket", side_effect=lambda *_a, **_kw: FakeSocket()),
+                mock.patch.object(cluster.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cluster, "wait_for_owned_servers", side_effect=fake_wait),
+            ):
+                nodes = cluster.start_cluster_nodes(
+                    "redis-server", Path(temporary), children, max_attempts=1
+                )
+
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual(len(children), 3)
+        self.assertEqual(len(seen_configs), 4)
+        self.assertNotIn("cluster-bus-port-protected-mode no", seen_configs[0])
+        self.assertTrue(
+            all("cluster-bus-port-protected-mode no" in config for config in seen_configs[1:])
+        )
+
+    def test_start_cluster_nodes_does_not_loop_if_cluster_bus_override_still_fails(self):
+        spawn_count = 0
+
+        def fake_popen(_cmd, **_kwargs):
+            nonlocal spawn_count
+            spawn_count += 1
+            return FakeChild(running=True, pid=9000 + spawn_count)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            children = []
+            with (
+                mock.patch.object(socket, "socket", side_effect=lambda *_a, **_kw: FakeSocket()),
+                mock.patch.object(cluster.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(
+                    cluster,
+                    "wait_for_owned_servers",
+                    side_effect=cluster.NodeStartupError(
+                        "cluster-bus-port-protected-mode is enabled",
+                        retryable=False,
+                        needs_disable_cluster_bus_protected_mode=True,
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    cluster.NodeStartupError, "cluster-bus-port-protected-mode"
+                ):
+                    cluster.start_cluster_nodes(
+                        "redis-server", Path(temporary), children, max_attempts=3
+                    )
+
+        self.assertEqual(spawn_count, 2)
         self.assertEqual(children, [])
 
     def test_owned_children_are_stopped_on_failure_timeout_and_interrupt(self):
