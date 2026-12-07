@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import random
 import shutil
 import socket
 import subprocess
@@ -13,21 +14,76 @@ import time
 
 
 HOST = "127.0.0.1"
+# 避开 Linux (32768..60999) 与 macOS/Windows (49152..65535) 的临时出站端口区间，
+# 同时也低于 Redis Cluster 默认 +10000 端口偏移上限 55535。
+PREFERRED_PORT_MIN = 17000
+PREFERRED_PORT_MAX = 31999
+PREFERRED_PORT_ATTEMPTS = 256
+MAX_START_ATTEMPTS = 5
+RETRYABLE_BIND_MARKERS = (
+    "address already in use",
+    "could not create server tcp listening socket",
+    "failed listening on port",
+    "cannot assign requested address",
+)
+
+
+class NodeStartupError(RuntimeError):
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _bind_reserved_socket(port):
+    reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        reservation.bind((HOST, port))
+        reservation.listen()
+        return reservation
+    except OSError:
+        reservation.close()
+        raise
+
+
+def _reserve_single_socket(used_ports):
+    for _ in range(PREFERRED_PORT_ATTEMPTS):
+        candidate = random.randint(PREFERRED_PORT_MIN, PREFERRED_PORT_MAX)
+        if candidate in used_ports:
+            continue
+        try:
+            reservation = _bind_reserved_socket(candidate)
+        except OSError:
+            continue
+        actual_port = reservation.getsockname()[1]
+        if actual_port in used_ports:
+            reservation.close()
+            continue
+        used_ports.add(actual_port)
+        return reservation
+
+    reservation = _bind_reserved_socket(0)
+    actual_port = reservation.getsockname()[1]
+    used_ports.add(actual_port)
+    return reservation
+
+
+@contextmanager
+def reserve_port_sockets(count):
+    reservations = []
+    used_ports = set()
+    try:
+        for _ in range(count):
+            reservations.append(_reserve_single_socket(used_ports))
+        yield reservations
+    finally:
+        for reservation in reservations:
+            reservation.close()
 
 
 @contextmanager
 def reserve_ports(count):
-    reservations = []
-    try:
-        for _ in range(count):
-            reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            reservation.bind((HOST, 0))
-            reservation.listen()
-            reservations.append(reservation)
+    with reserve_port_sockets(count) as reservations:
         yield [reservation.getsockname()[1] for reservation in reservations]
-    finally:
-        for reservation in reservations:
-            reservation.close()
 
 
 def node_config(directory, client_port, bus_port):
@@ -63,11 +119,34 @@ def test_environment(inherited, seed_urls):
     return environment
 
 
-def read_process_id(port, timeout=0.2):
+def read_log_tail(log_path, max_lines=20, max_chars=2000):
+    if log_path is None:
+        return ""
+    try:
+        content = Path(log_path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not content:
+        return ""
+    lines = content.splitlines()[-max_lines:]
+    tail = "\n".join(lines)
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def is_retryable_bind_failure(log_text):
+    lowered = log_text.lower()
+    return any(marker in lowered for marker in RETRYABLE_BIND_MARKERS)
+
+
+def read_process_id(port, timeout=0.5):
     with socket.create_connection((HOST, port), timeout=timeout) as client:
         client.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
         with client.makefile("rb") as reply:
             header = reply.readline()
+            if not header:
+                raise EOFError("INFO server 连接提前关闭。")
             if not header.startswith(b"$"):
                 raise RuntimeError("INFO server 未返回 bulk string。")
             size = int(header[1:].strip())
@@ -80,16 +159,32 @@ def read_process_id(port, timeout=0.2):
     raise RuntimeError("INFO server 缺少 process_id。")
 
 
-def wait_for_owned_servers(nodes, timeout=10):
-    pending = {port: child for port, child in nodes}
+def wait_for_owned_servers(nodes, timeout=15):
+    pending = {}
+    for entry in nodes:
+        if len(entry) == 2:
+            port, child = entry
+            log_path = None
+        else:
+            port, child, log_path = entry
+        pending[port] = (child, log_path)
+
     deadline = time.monotonic() + timeout
     while pending and time.monotonic() < deadline:
-        for port, child in list(pending.items()):
-            if child.poll() is not None:
-                raise RuntimeError(f"临时 Redis 子进程 {child.pid} 启动失败。")
+        for port, (child, log_path) in list(pending.items()):
+            exit_code = child.poll()
+            if exit_code is not None:
+                log_tail = read_log_tail(log_path)
+                detail = f"临时 Redis 子进程 {child.pid}（端口 {port}）启动失败，退出码 {exit_code}。"
+                if log_tail:
+                    detail += f"\nRedis 日志：\n{log_tail}"
+                raise NodeStartupError(
+                    detail,
+                    retryable=is_retryable_bind_failure(log_tail),
+                )
             try:
                 actual_pid = read_process_id(port)
-            except (OSError, UnicodeError, ValueError):
+            except (OSError, EOFError, UnicodeError, ValueError):
                 continue
             if actual_pid != child.pid:
                 raise RuntimeError(
@@ -99,7 +194,14 @@ def wait_for_owned_servers(nodes, timeout=10):
         if pending:
             time.sleep(0.05)
     if pending:
-        raise RuntimeError("等待临时 Redis Cluster 节点超时。")
+        details = []
+        for port, (_child, log_path) in pending.items():
+            log_tail = read_log_tail(log_path)
+            if log_tail:
+                details.append(f"端口 {port} 日志：\n{log_tail}")
+            else:
+                details.append(f"端口 {port} 无日志输出")
+        raise RuntimeError("等待临时 Redis Cluster 节点超时。\n" + "\n".join(details))
 
 
 def stop_children(children):
@@ -124,6 +226,73 @@ def owned_children():
         stop_children(children)
 
 
+def start_cluster_nodes(redis_server, temporary_root, children, max_attempts=MAX_START_ATTEMPTS):
+    for attempt in range(1, max_attempts + 1):
+        attempt_root = temporary_root / f"attempt-{attempt}"
+        attempt_root.mkdir()
+        try:
+            with reserve_port_sockets(6) as reservations:
+                nodes = []
+                for index in range(3):
+                    directory = attempt_root / f"node-{index + 1}"
+                    directory.mkdir()
+                    client_reservation = reservations[index * 2]
+                    bus_reservation = reservations[index * 2 + 1]
+                    client_port = client_reservation.getsockname()[1]
+                    bus_port = bus_reservation.getsockname()[1]
+                    config = directory / "redis.conf"
+                    log_path = directory / "redis.log"
+                    config.write_text(
+                        node_config(directory, client_port, bus_port), encoding="utf-8"
+                    )
+                    nodes.append(
+                        (
+                            directory,
+                            config,
+                            client_port,
+                            bus_port,
+                            log_path,
+                            client_reservation,
+                            bus_reservation,
+                        )
+                    )
+
+                started_nodes = []
+                for (
+                    directory,
+                    config,
+                    client_port,
+                    bus_port,
+                    log_path,
+                    client_reservation,
+                    bus_reservation,
+                ) in nodes:
+                    # 仅在启动当前节点前释放其对应端口，避免并发启动与探测抢占后续节点端口。
+                    client_reservation.close()
+                    bus_reservation.close()
+                    with log_path.open("wb") as log:
+                        child = subprocess.Popen(
+                            [redis_server, str(config)],
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                        )
+                    children.append(child)
+                    wait_for_owned_servers([(client_port, child, log_path)])
+                    started_nodes.append((directory, config, client_port, log_path))
+
+                return started_nodes
+        except NodeStartupError as error:
+            stop_children(children)
+            children.clear()
+            if not error.retryable or attempt >= max_attempts:
+                raise
+            print(
+                f"临时 Redis 节点端口冲突，准备重试（第 {attempt}/{max_attempts} 次失败）：{error}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
 def main():
     redis_server = shutil.which("redis-server")
     redis_cli = shutil.which("redis-cli")
@@ -135,31 +304,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="redix-cluster-test-") as temporary:
         with owned_children() as children:
             temporary_root = Path(temporary)
-            with reserve_ports(6) as ports:
-                nodes = []
-                for index in range(3):
-                    directory = temporary_root / f"node-{index + 1}"
-                    directory.mkdir()
-                    client_port = ports[index * 2]
-                    bus_port = ports[index * 2 + 1]
-                    config = directory / "redis.conf"
-                    config.write_text(
-                        node_config(directory, client_port, bus_port), encoding="utf-8"
-                    )
-                    nodes.append((directory, config, client_port))
-
-            for directory, config, client_port in nodes:
-                with (directory / "redis.log").open("wb") as log:
-                    child = subprocess.Popen(
-                        [redis_server, str(config)],
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                    )
-                children.append(child)
-
-            wait_for_owned_servers(
-                [(node[2], child) for node, child in zip(nodes, children)]
-            )
+            nodes = start_cluster_nodes(redis_server, temporary_root, children)
             addresses = [f"{HOST}:{node[2]}" for node in nodes]
             cluster = subprocess.run(
                 [
@@ -184,7 +329,7 @@ def main():
 
             # Cluster creation must not have replaced any listener with an unrelated process.
             wait_for_owned_servers(
-                [(node[2], child) for node, child in zip(nodes, children)]
+                [(node[2], child, node[3]) for node, child in zip(nodes, children)]
             )
             seed_urls = [f"redis://{address}" for address in addresses]
             environment = test_environment(os.environ, seed_urls)
